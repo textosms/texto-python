@@ -137,6 +137,12 @@ def texto_webhook():
     return "", 200
 ```
 
+When a secret is supplied, `parse_webhook_event` raises `ValueError` if the
+signature is missing or wrong, if an empty secret is passed, or if the body is
+not a JSON object. The signature header may include or omit the `sha256=`
+prefix and is accepted in either hex case. Pass `secret=None` only when you
+deliberately want to decode without verification.
+
 ## Errors
 
 ```python

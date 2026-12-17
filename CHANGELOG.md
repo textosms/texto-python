@@ -23,6 +23,9 @@ All notable changes to `texto-sdk` are documented here. This project follows
   longer than the exponential backoff.
 - Lowercase HTTP methods are normalised, so `request("get", ...)` is retried
   like `GET`.
+- `parse_webhook_event` fails closed on an empty secret and on payloads that
+  are not JSON objects; signatures in uppercase hex or with surrounding
+  whitespace now verify.
 - `send_batch` rejects a bare string, an empty list, more than 1,000 entries
   and recipients without a `phone` key instead of sending them to the API.
 
