@@ -37,6 +37,25 @@ texto = Texto(
 `base_url` can be overridden, but only to point tests at a mock server or a
 corporate proxy. The production API is always `https://api.texto.com.au`.
 
+`api_key`, `base_url`, `timeout` and `max_retries` are validated when the
+client is created. An empty key, a `base_url` without `http://` or `https://`,
+a negative or non-integer `max_retries`, and a zero, negative or non-finite
+`timeout` raise `ValueError` naming the option.
+
+The client can also be used as a context manager. Exiting the `with` block
+closes the HTTP session it created; a session passed in through `session=` is
+left open for the caller.
+
+## Retries
+
+`GET`, `PUT` and `DELETE` requests, and any request given an `idempotency_key`,
+are retried up to `max_retries` times on connection errors and on 408, 409,
+429, 500, 502, 503 and 504 responses. Retries wait a 0.5 s, 1 s, 2 s, 4 s
+backoff; when the API sends a `Retry-After` header (in seconds or as an
+HTTP-date) the wait becomes the longer of the two. `POST` requests without an
+idempotency key are sent once, because repeating them could send the same
+message twice.
+
 ## Sending
 
 ```python
@@ -62,6 +81,11 @@ texto.send_batch(
 payload = texto.get_message(result["message_id"])
 print(payload["delivery_receipt"])
 ```
+
+`send` and `send_batch` check their arguments before calling the API: `to` and
+`message` must be non-empty strings, and `send_batch` takes 1 to 1,000
+recipients, each a phone string or a dict with a non-empty `phone` key. Invalid
+input raises `ValueError` naming the argument.
 
 ## Replies and opt-outs
 
@@ -112,6 +136,12 @@ def texto_webhook():
         print("Delivery status", event["delivery_receipt"])
     return "", 200
 ```
+
+When a secret is supplied, `parse_webhook_event` raises `ValueError` if the
+signature is missing or wrong, if an empty secret is passed, or if the body is
+not a JSON object. The signature header may include or omit the `sha256=`
+prefix and is accepted in either hex case. Pass `secret=None` only when you
+deliberately want to decode without verification.
 
 ## Errors
 

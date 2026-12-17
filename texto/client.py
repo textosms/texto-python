@@ -1,7 +1,11 @@
 """Client for the Texto SMS API."""
 
+import math
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional, Sequence, Union
+from urllib.parse import quote
 
 import requests
 
@@ -9,6 +13,7 @@ from .errors import TextoConnectionError, error_from_response
 
 DEFAULT_BASE_URL = "https://api.texto.com.au"
 RETRYABLE_STATUSES = {408, 409, 429, 500, 502, 503, 504}
+MAX_BATCH_RECIPIENTS = 1000
 VERSION = "1.0.0"
 
 JSON = Dict[str, Any]
@@ -16,6 +21,49 @@ JSON = Dict[str, Any]
 
 def _clean(data: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in data.items() if v is not None}
+
+
+def _require_text(value: Any, name: str) -> str:
+    """Return ``value`` when it is a non-empty string, else raise ``ValueError``."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string.")
+    return value
+
+
+def _path_segment(value: Any, name: str) -> str:
+    """Encode an identifier for use as a single URL path segment."""
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise ValueError(f"{name} must be a non-empty string.")
+    text = str(value)
+    if not text.strip():
+        raise ValueError(f"{name} must be a non-empty string.")
+    return quote(text, safe="")
+
+
+def _parse_retry_after(value: Optional[str]) -> Optional[float]:
+    """Parse a ``Retry-After`` header: delta-seconds or an HTTP-date.
+
+    Returns a non-negative number of seconds, or ``None`` when the header is
+    absent or cannot be parsed.
+    """
+    if not value:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        seconds = (when - datetime.now(timezone.utc)).total_seconds()
+    if not math.isfinite(seconds):
+        return None
+    return max(0.0, seconds)
 
 
 class Texto:
@@ -38,13 +86,40 @@ class Texto:
         :param base_url: Only override to point at a mock server or corporate
             proxy during testing. Production is always the Texto API.
         """
-        if not api_key:
+        if not isinstance(api_key, str) or not api_key.strip():
             raise ValueError("A Texto API key is required.")
+        if not isinstance(base_url, str) or not base_url.strip():
+            raise ValueError("base_url must be a non-empty URL.")
+        if not base_url.strip().lower().startswith(("http://", "https://")):
+            raise ValueError("base_url must start with http:// or https://.")
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+            raise ValueError("max_retries must be an integer of 0 or more.")
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError("timeout must be a positive number of seconds.")
         self.api_key = api_key
-        self.base_url = base_url.rstrip("/")
+        self.base_url = base_url.strip().rstrip("/")
         self.timeout = timeout
         self.max_retries = max_retries
-        self.session = session or requests.Session()
+        self.session = session if session is not None else requests.Session()
+        self._owns_session = session is None
+
+    # ── lifecycle ───────────────────────────────────────────────────
+
+    def close(self) -> None:
+        """Close the HTTP session, but only if this client created it."""
+        if self._owns_session:
+            self.session.close()
+
+    def __enter__(self) -> "Texto":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
 
     # ── transport ───────────────────────────────────────────────────
 
@@ -57,6 +132,11 @@ class Texto:
         idempotency_key: Optional[str] = None,
     ) -> Any:
         """Perform a raw request. Exposed for endpoints not yet wrapped."""
+        if not isinstance(method, str) or not method.strip():
+            raise ValueError("method must be a non-empty HTTP method.")
+        if not isinstance(path, str) or not path.startswith("/"):
+            raise ValueError("path must be a string starting with '/'.")
+        method = method.strip().upper()
         url = self.base_url + path
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -70,9 +150,10 @@ class Texto:
         retries = self.max_retries if idempotent else 0
 
         last_error: Optional[Exception] = None
+        delay = 0.0
         for attempt in range(retries + 1):
             if attempt:
-                time.sleep(min(2**attempt * 0.25, 4.0))
+                time.sleep(delay)
             try:
                 response = self.session.request(
                     method,
@@ -85,6 +166,7 @@ class Texto:
             except requests.RequestException as exc:
                 last_error = TextoConnectionError(f"Request to {path} failed: {exc}")
                 if attempt < retries:
+                    delay = min(2 ** (attempt + 1) * 0.25, 4.0)
                     continue
                 raise last_error from exc
 
@@ -96,17 +178,17 @@ class Texto:
             if response.ok:
                 return body
 
+            request_id = response.headers.get("X-Request-Id")
+            retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+
             if response.status_code in RETRYABLE_STATUSES and attempt < retries:
-                last_error = error_from_response(response.status_code, body)
+                last_error = error_from_response(response.status_code, body, request_id, retry_after)
+                delay = min(2 ** (attempt + 1) * 0.25, 4.0)
+                if retry_after is not None:
+                    delay = max(delay, retry_after)
                 continue
 
-            retry_after = response.headers.get("Retry-After")
-            raise error_from_response(
-                response.status_code,
-                body,
-                response.headers.get("X-Request-Id"),
-                float(retry_after) if retry_after and retry_after.isdigit() else None,
-            )
+            raise error_from_response(response.status_code, body, request_id, retry_after)
 
         raise last_error or TextoConnectionError(f"Request to {path} failed")
 
@@ -134,6 +216,8 @@ class Texto:
         opt-out mechanism for Sender ID sends, where recipients cannot reply
         STOP.
         """
+        _require_text(to, "to")
+        _require_text(message, "message")
         return self.request(
             "POST",
             "/send",
@@ -163,12 +247,30 @@ class Texto:
         opt-out link (always shortened to 15 characters) — recommended for
         Sender ID sends, where recipients cannot reply STOP.
         """
+        _require_text(message, "message")
+        if isinstance(recipients, (str, bytes)) or not isinstance(recipients, Sequence):
+            raise ValueError("recipients must be a list of phone numbers or {'phone': ...} objects.")
+        if not recipients:
+            raise ValueError("recipients must contain at least one recipient.")
+        if len(recipients) > MAX_BATCH_RECIPIENTS:
+            raise ValueError(f"recipients cannot contain more than {MAX_BATCH_RECIPIENTS} entries.")
+        payload_recipients: List[Union[str, Dict[str, Any]]] = []
+        for index, recipient in enumerate(recipients):
+            if isinstance(recipient, str):
+                _require_text(recipient, f"recipients[{index}]")
+            elif isinstance(recipient, dict):
+                _require_text(recipient.get("phone"), f"recipients[{index}]['phone']")
+            else:
+                raise ValueError(
+                    f"recipients[{index}] must be a phone number string or a dict with a 'phone' key."
+                )
+            payload_recipients.append(recipient)
         return self.request(
             "POST",
             "/send-batch",
             json_body=_clean(
                 {
-                    "recipients": list(recipients),
+                    "recipients": payload_recipients,
                     "message": message,
                     "sender": sender,
                     "link_tracking": link_tracking,
@@ -179,11 +281,15 @@ class Texto:
 
     def get_message(self, message_id: str) -> JSON:
         """Fetch a message and its delivery receipt by id or idempotency key."""
-        return self.request("GET", f"/message/{message_id}")
+        return self.request("GET", f"/message/{_path_segment(message_id, 'message_id')}")
 
     def get_campaign(self, campaign_id: str, limit: Optional[int] = None, offset: Optional[int] = None) -> JSON:
         """Fetch a campaign with its per-message results."""
-        return self.request("GET", f"/campaign/{campaign_id}", params={"limit": limit, "offset": offset})
+        return self.request(
+            "GET",
+            f"/campaign/{_path_segment(campaign_id, 'campaign_id')}",
+            params={"limit": limit, "offset": offset},
+        )
 
     # ── inbox and opt-outs ──────────────────────────────────────────
 
@@ -220,15 +326,23 @@ class Texto:
 
     def account_balance(self, account_id: str) -> int:
         """Credit balance for a sub-account."""
-        return self.request("GET", f"/account/{account_id}/balance")["credits"]
+        return self.request("GET", f"/account/{_path_segment(account_id, 'account_id')}/balance")["credits"]
 
     def allocate_credits(self, account_id: str, amount: int) -> JSON:
         """Move credits from the calling account down to a sub-account."""
-        return self.request("POST", f"/account/{account_id}/credits/allocate", json_body={"amount": amount})
+        return self.request(
+            "POST",
+            f"/account/{_path_segment(account_id, 'account_id')}/credits/allocate",
+            json_body={"amount": amount},
+        )
 
     def recall_credits(self, account_id: str, amount: int) -> JSON:
         """Pull credits back from a sub-account."""
-        return self.request("POST", f"/account/{account_id}/credits/recall", json_body={"amount": amount})
+        return self.request(
+            "POST",
+            f"/account/{_path_segment(account_id, 'account_id')}/credits/recall",
+            json_body={"amount": amount},
+        )
 
     # ── accounts ────────────────────────────────────────────────────
 
@@ -267,7 +381,7 @@ class Texto:
 
     def get_account(self, account_id: str) -> JSON:
         """Fetch full detail for an account."""
-        return self.request("GET", f"/account/{account_id}")["account"]
+        return self.request("GET", f"/account/{_path_segment(account_id, 'account_id')}")["account"]
 
     def update_account(
         self,
@@ -281,7 +395,7 @@ class Texto:
         """Update a sub-account."""
         return self.request(
             "PATCH",
-            f"/account/{account_id}",
+            f"/account/{_path_segment(account_id, 'account_id')}",
             json_body=_clean(
                 {
                     "business_name": business_name,
@@ -295,7 +409,7 @@ class Texto:
 
     def delete_account(self, account_id: str) -> JSON:
         """Schedule a sub-account for deletion."""
-        return self.request("DELETE", f"/account/{account_id}")
+        return self.request("DELETE", f"/account/{_path_segment(account_id, 'account_id')}")
 
     # ── users and access ────────────────────────────────────────────
 
@@ -305,7 +419,7 @@ class Texto:
 
     def list_account_users(self, account_id: str) -> List[JSON]:
         """Team members on a specific account, including inherited ones."""
-        return self.request("GET", f"/account/{account_id}/users")["users"]
+        return self.request("GET", f"/account/{_path_segment(account_id, 'account_id')}/users")["users"]
 
     def invite_user(
         self,
@@ -318,17 +432,20 @@ class Texto:
         """Invite a person to an account."""
         return self.request(
             "POST",
-            f"/account/{account_id}/users",
+            f"/account/{_path_segment(account_id, 'account_id')}/users",
             json_body=_clean({"email": email, "name": name, "can_send": can_send, "can_billing": can_billing}),
         )
 
     def remove_user(self, account_id: str, member_id: str) -> JSON:
         """Remove a team member using the row id from the users list."""
-        return self.request("DELETE", f"/account/{account_id}/users/{member_id}")
+        return self.request(
+            "DELETE",
+            f"/account/{_path_segment(account_id, 'account_id')}/users/{_path_segment(member_id, 'member_id')}",
+        )
 
     def get_access(self, account_id: str) -> JSON:
         """Read parent-management and inherited-team settings."""
-        return self.request("GET", f"/account/{account_id}/access")
+        return self.request("GET", f"/account/{_path_segment(account_id, 'account_id')}/access")
 
     def set_access(
         self,
@@ -339,7 +456,7 @@ class Texto:
         """Update parent-management and inherited-team settings."""
         return self.request(
             "PUT",
-            f"/account/{account_id}/access",
+            f"/account/{_path_segment(account_id, 'account_id')}/access",
             json_body=_clean(
                 {
                     "managed_by_parent": managed_by_parent,
@@ -352,15 +469,22 @@ class Texto:
 
     def list_keys(self, account_id: str) -> List[JSON]:
         """List API keys on an account. Key values are never returned."""
-        return self.request("GET", f"/account/{account_id}/keys")["keys"]
+        return self.request("GET", f"/account/{_path_segment(account_id, 'account_id')}/keys")["keys"]
 
     def create_key(self, account_id: str, name: str) -> JSON:
         """Create an API key. The full value is returned once — store it securely."""
-        return self.request("POST", f"/account/{account_id}/key", json_body={"name": name})
+        return self.request(
+            "POST",
+            f"/account/{_path_segment(account_id, 'account_id')}/key",
+            json_body={"name": name},
+        )
 
     def revoke_key(self, account_id: str, key_id: str) -> JSON:
         """Revoke an API key."""
-        return self.request("DELETE", f"/account/{account_id}/key/{key_id}")
+        return self.request(
+            "DELETE",
+            f"/account/{_path_segment(account_id, 'account_id')}/key/{_path_segment(key_id, 'key_id')}",
+        )
 
     # ── numbers ─────────────────────────────────────────────────────
 
@@ -374,7 +498,7 @@ class Texto:
 
     def list_account_numbers(self, account_id: str) -> List[JSON]:
         """Numbers assigned to a specific account."""
-        return self.request("GET", f"/account/{account_id}/numbers")["numbers"]
+        return self.request("GET", f"/account/{_path_segment(account_id, 'account_id')}/numbers")["numbers"]
 
     def available_numbers(
         self,
@@ -400,11 +524,19 @@ class Texto:
 
     def assign_numbers(self, account_id: str, numbers: Union[str, Sequence[str]]) -> JSON:
         """Assign parent-owned numbers to a sub-account."""
-        return self.request("POST", f"/account/{account_id}/numbers/assign", json_body={"numbers": numbers})
+        return self.request(
+            "POST",
+            f"/account/{_path_segment(account_id, 'account_id')}/numbers/assign",
+            json_body={"numbers": numbers},
+        )
 
     def recall_numbers(self, account_id: str, numbers: Union[str, Sequence[str]]) -> JSON:
         """Recall numbers from a sub-account."""
-        return self.request("POST", f"/account/{account_id}/numbers/recall", json_body={"numbers": numbers})
+        return self.request(
+            "POST",
+            f"/account/{_path_segment(account_id, 'account_id')}/numbers/recall",
+            json_body={"numbers": numbers},
+        )
 
     # ── webhooks ────────────────────────────────────────────────────
 
@@ -448,7 +580,11 @@ class Texto:
 
     def account_report(self, account_id: str, **filters: Any) -> JSON:
         """Report for a specific account in the hierarchy."""
-        return self.request("GET", f"/account/{account_id}/report", params=self._report_params(filters))
+        return self.request(
+            "GET",
+            f"/account/{_path_segment(account_id, 'account_id')}/report",
+            params=self._report_params(filters),
+        )
 
     def group_report(self, from_: Optional[str] = None, to: Optional[str] = None) -> JSON:
         """Report across the calling account and all its sub-accounts."""
