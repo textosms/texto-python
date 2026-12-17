@@ -37,6 +37,15 @@ texto = Texto(
 `base_url` can be overridden, but only to point tests at a mock server or a
 corporate proxy. The production API is always `https://api.texto.com.au`.
 
+`api_key`, `base_url`, `timeout` and `max_retries` are validated when the
+client is created. An empty key, a `base_url` without `http://` or `https://`,
+a negative or non-integer `max_retries`, and a zero, negative or non-finite
+`timeout` raise `ValueError` naming the option.
+
+The client can also be used as a context manager. Exiting the `with` block
+closes the HTTP session it created; a session passed in through `session=` is
+left open for the caller.
+
 ## Sending
 
 ```python
@@ -62,6 +71,11 @@ texto.send_batch(
 payload = texto.get_message(result["message_id"])
 print(payload["delivery_receipt"])
 ```
+
+`send` and `send_batch` check their arguments before calling the API: `to` and
+`message` must be non-empty strings, and `send_batch` takes 1 to 1,000
+recipients, each a phone string or a dict with a non-empty `phone` key. Invalid
+input raises `ValueError` naming the argument.
 
 ## Replies and opt-outs
 
