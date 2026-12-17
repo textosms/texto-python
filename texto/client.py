@@ -2,6 +2,8 @@
 
 import math
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional, Sequence, Union
 from urllib.parse import quote
 
@@ -36,6 +38,32 @@ def _path_segment(value: Any, name: str) -> str:
     if not text.strip():
         raise ValueError(f"{name} must be a non-empty string.")
     return quote(text, safe="")
+
+
+def _parse_retry_after(value: Optional[str]) -> Optional[float]:
+    """Parse a ``Retry-After`` header: delta-seconds or an HTTP-date.
+
+    Returns a non-negative number of seconds, or ``None`` when the header is
+    absent or cannot be parsed.
+    """
+    if not value:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        seconds = (when - datetime.now(timezone.utc)).total_seconds()
+    if not math.isfinite(seconds):
+        return None
+    return max(0.0, seconds)
 
 
 class Texto:
@@ -108,6 +136,7 @@ class Texto:
             raise ValueError("method must be a non-empty HTTP method.")
         if not isinstance(path, str) or not path.startswith("/"):
             raise ValueError("path must be a string starting with '/'.")
+        method = method.strip().upper()
         url = self.base_url + path
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -121,9 +150,10 @@ class Texto:
         retries = self.max_retries if idempotent else 0
 
         last_error: Optional[Exception] = None
+        delay = 0.0
         for attempt in range(retries + 1):
             if attempt:
-                time.sleep(min(2**attempt * 0.25, 4.0))
+                time.sleep(delay)
             try:
                 response = self.session.request(
                     method,
@@ -136,6 +166,7 @@ class Texto:
             except requests.RequestException as exc:
                 last_error = TextoConnectionError(f"Request to {path} failed: {exc}")
                 if attempt < retries:
+                    delay = min(2 ** (attempt + 1) * 0.25, 4.0)
                     continue
                 raise last_error from exc
 
@@ -147,17 +178,17 @@ class Texto:
             if response.ok:
                 return body
 
+            request_id = response.headers.get("X-Request-Id")
+            retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+
             if response.status_code in RETRYABLE_STATUSES and attempt < retries:
-                last_error = error_from_response(response.status_code, body)
+                last_error = error_from_response(response.status_code, body, request_id, retry_after)
+                delay = min(2 ** (attempt + 1) * 0.25, 4.0)
+                if retry_after is not None:
+                    delay = max(delay, retry_after)
                 continue
 
-            retry_after = response.headers.get("Retry-After")
-            raise error_from_response(
-                response.status_code,
-                body,
-                response.headers.get("X-Request-Id"),
-                float(retry_after) if retry_after and retry_after.isdigit() else None,
-            )
+            raise error_from_response(response.status_code, body, request_id, retry_after)
 
         raise last_error or TextoConnectionError(f"Request to {path} failed")
 

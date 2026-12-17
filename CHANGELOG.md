@@ -18,6 +18,11 @@ All notable changes to `texto-sdk` are documented here. This project follows
   or non-finite timeouts, now raise `ValueError` at construction instead of
   failing inside the first request (a negative `max_retries` sent no request at
   all and reported a connection error).
+- Retries now honour `Retry-After` headers that are decimals or HTTP-dates
+  instead of only whole seconds, and wait for the header value when it is
+  longer than the exponential backoff.
+- Lowercase HTTP methods are normalised, so `request("get", ...)` is retried
+  like `GET`.
 - `send_batch` rejects a bare string, an empty list, more than 1,000 entries
   and recipients without a `phone` key instead of sending them to the API.
 

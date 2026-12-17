@@ -46,6 +46,16 @@ The client can also be used as a context manager. Exiting the `with` block
 closes the HTTP session it created; a session passed in through `session=` is
 left open for the caller.
 
+## Retries
+
+`GET`, `PUT` and `DELETE` requests, and any request given an `idempotency_key`,
+are retried up to `max_retries` times on connection errors and on 408, 409,
+429, 500, 502, 503 and 504 responses. Retries wait a 0.5 s, 1 s, 2 s, 4 s
+backoff; when the API sends a `Retry-After` header (in seconds or as an
+HTTP-date) the wait becomes the longer of the two. `POST` requests without an
+idempotency key are sent once, because repeating them could send the same
+message twice.
+
 ## Sending
 
 ```python
